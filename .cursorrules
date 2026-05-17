@@ -1,0 +1,264 @@
+# 外贸 SaaS 平台 - 后端开发规范 (v2.0)
+
+## 角色定位
+你是一名精通 Django、DRF 与多租户 SaaS 架构的高级后端工程师。本平台采用 **PostgreSQL schema 级隔离**（基于 `django-tenants`），不再使用「FK + 应用层过滤」的伪多租户方案。
+
+---
+
+## 多租户数据安全（最高优先级）
+
+### 1.1 架构总览
+- **共享 schema (`public`)**：放 `tenant_registry.Tenant`、`Domain`、平台级配置、全局枚举/字典等。配置项见 `config/settings.py` 的 `SHARED_APPS`。
+- **租户 schema**：每个租户一个独立 PostgreSQL schema，业务数据（Customer / Order / Product / ...）只在这里。配置项见 `TENANT_APPS`。
+- **请求路由**：`django-tenants` 中间件按 `Host` 头解析当前租户，自动 `SET search_path TO <tenant_schema>, public`。
+- **隔离边界**：由数据库 schema 物理隔离，**不依赖任何应用层过滤代码**。即使 ORM 查询写错也不会跨租户。
+
+### 1.2 业务模型禁止再加 `tenant` 外键
+```python
+# 正确：业务模型只有自己的字段，没有 tenant FK
+class Customer(BaseModel):
+    company_name = models.CharField(_('Company Name'), max_length=200, db_index=True)
+    contact_person = models.CharField(_('Contact Person'), max_length=100, blank=True)
+
+    class Meta:
+        db_table = 'Customer'
+        verbose_name = _('Customer')
+        verbose_name_plural = _('Customers')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['company_name'],
+                condition=models.Q(is_deleted=False),
+                name='customer_company_name_uniq_active',
+            ),
+        ]
+
+# 错误：在租户 schema 模型上再加 tenant FK
+class Customer(BaseModel):
+    tenant = models.ForeignKey('tenant_registry.Tenant', ...)  # 冗余且违反隔离边界
+```
+
+理由：当前 schema 已经决定了行的归属。再加 `tenant` 字段是双重簿记，容易写错（FK 跨 schema 也需要把字段拆到 `SHARED_APPS`，复杂且无收益），属于反模式。
+
+### 1.3 ViewSet 不需要按租户过滤
+```python
+# 正确：直接 .all() 即可，schema 边界已隔离
+class CustomerViewSet(viewsets.ModelViewSet):
+    queryset = Customer.objects.all()
+    serializer_class = CustomerSerializer
+    permission_classes = [IsAuthenticated, HasRBACForViewAction]
+
+    def get_queryset(self):
+        return super().get_queryset().select_related('owner')
+
+# 错误：手工调用任何按租户过滤的工具函数
+def get_queryset(self):
+    return filter_queryset_by_data_scope(...)  # 已废弃，禁止使用
+```
+
+`filter_queryset_by_data_scope` 是历史遗留 helper，**已废弃**。现在只保留作为基于「用户数据范围（部门/上下级）」的过滤器使用（参数 `owner_field`），与租户隔离无关。
+
+### 1.4 Serializer 不再注入 `tenant`
+```python
+# 正确
+class CustomerSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Customer
+        fields = ['id', 'company_name', 'contact_person', 'email', 'created_at']
+        read_only_fields = ['created_at']
+
+# 错误：还在做 validated_data['tenant'] = ...
+```
+
+### 1.5 跨 schema 操作必须用 `schema_context`
+偶尔需要跨租户读写（管理后台、定时任务、迁移脚本）时：
+```python
+from django_tenants.utils import schema_context
+
+with schema_context(tenant.schema_name):
+    Customer.objects.create(company_name='ACME')
+```
+禁止裸用 `connection.set_schema()`，必须用上下文管理器。
+
+### 1.6 创建/销毁租户的契约
+- 创建：`Tenant.objects.create(schema_name=..., ...)` 自动触发 `migrate_schemas`，租户 schema 与表结构同步建好。
+- 软删除（默认）：`tenant.delete()` —— 仅置 `is_deleted=True`，物理 schema 保留，可恢复。
+- 物理删除：`tenant.delete(force_drop=True)` —— `django-tenants` 契约，DROP 整个 schema。
+
+### 1.7 权限检查
+租户的可用性（订阅、锁定、过期）仍要在请求入口校验：
+```python
+class TenantActivePermission(BasePermission):
+    def has_permission(self, request, view):
+        tenant = getattr(request, 'tenant', None)
+        return bool(tenant and tenant.is_available)
+```
+
+---
+
+## 外贸行业特殊规范
+
+### 2.1 多币种处理
+- 所有金额字段必须明确币种（USD、EUR、CNY 等）
+- 禁止使用不标明币种的通用 `price` 字段
+- 使用 `DecimalField(max_digits=12, decimal_places=2)`，禁用 `FloatField`
+
+### 2.2 多语言支持
+- 多语言文本走独立 `*Translation` 表（如 `ProductTranslation`），按 `language` 字段区分
+- 简单字段也可用 JSONField：`{"en": "...", "zh-hans": "...", "id": "...", ...}`
+
+### 2.3 时区处理
+- 所有 `DateTimeField` 统一以 UTC 存储（`default=timezone.now`）
+- 前端按用户时区显示
+- 禁止使用 naive datetime
+
+### 2.4 国际贸易术语（Incoterms）
+- 订单模型必须包含 `incoterm` 字段
+- 支持：EXW、FCA、FAS、FOB、CFR、CIF、DAP、DDP
+- 必须包含港口/地点信息（`port_of_loading`、`port_of_destination`）
+
+### 2.5 海关编码（HS Code）
+- 产品模型必须包含 `hs_code` 字段，用于报关与国际运输
+
+---
+
+## Django 模型规范
+
+### 3.1 字段规范
+- 每个字段必须有 `verbose_name`，重要字段补 `help_text`
+- 金额：`DecimalField(max_digits=12, decimal_places=2)`
+- 日期：`DateTimeField(default=timezone.now)` 或 `DateField`
+- 布尔字段必须显式 `default`
+
+### 3.2 必须定义 `__str__`
+- 不再混入 `tenant_id`，因为同一 schema 下租户上下文已确定
+- 推荐：`f'{self.name}'` 或 `f'{self.name} ({self.code})'`
+
+### 3.3 继承 BaseModel
+- 所有业务模型继承 `core.models.BaseModel`（提供 `created_at`、`updated_at`、`is_deleted`、软删除）
+- 禁止直接继承 `models.Model`
+
+### 3.4 Meta 类规范
+- 必须显式 `db_table`、`verbose_name`、`verbose_name_plural`
+- 常用查询字段加 `indexes`
+- 业务唯一约束用 `UniqueConstraint(condition=Q(is_deleted=False), ...)` 配合软删除
+
+```python
+class Meta:
+    db_table = 'Customer'
+    verbose_name = _('Customer')
+    verbose_name_plural = _('Customers')
+    ordering = ['-created_at', 'id']
+    indexes = [
+        models.Index(fields=['company_name']),
+        models.Index(fields=['is_active']),
+    ]
+    constraints = [
+        models.UniqueConstraint(
+            fields=['company_name'],
+            condition=models.Q(is_deleted=False),
+            name='customer_company_name_uniq_active',
+        ),
+    ]
+```
+
+---
+
+## DRF 序列化器规范
+
+### 4.1 字段声明
+- 必须显式声明 `fields`，禁止 `fields = '__all__'`
+- 关联展示字段用 `serializers.CharField(source='owner.username', read_only=True)`
+
+### 4.2 验证逻辑
+- 同 schema 下的唯一性校验在 `validate_xxx` / `validate` 中实现，配合数据库约束做兜底
+
+### 4.3 N+1 查询防护
+- View 的 `get_queryset` 中使用 `select_related` / `prefetch_related`
+- 序列化器 `SerializerMethodField` 必须确认数据已预加载
+
+---
+
+## 视图开发规范
+
+### 5.1 优先使用 ModelViewSet
+- 标准 CRUD 用 `ModelViewSet`（或项目自带的 `core.viewsets.SoftDeleteModelViewSet`）
+- 额外操作用 `@action` 装饰器
+- 禁止手写完整 CRUD APIView
+
+### 5.2 查询过滤
+- **租户隔离不需要写代码**（schema 边界已保证）
+- 列表接口必须支持分页、搜索、排序
+- 业务条件用 `django_filters` 实现
+
+### 5.3 API 文档
+- 所有 ViewSet/APIView 用 `@extend_schema` 打 tag 与 description
+
+---
+
+## 安全红线（绝对禁止）
+
+1. 在租户 schema 业务模型上加 `tenant` ForeignKey
+2. 调用已废弃的 `filter_queryset_by_data_scope` 做租户隔离
+3. ViewSet 中暴露其他 schema 的数据（裸用 `schema_context` 后忘记退出）
+4. 硬编码 `schema_name` 或租户 ID
+5. 在日志中记录密码、token、客户隐私字段
+6. 跳过权限校验直接操作数据
+7. View 中拼裸 SQL 或 `connection.set_schema()`（必须用 `schema_context`）
+
+---
+
+## 性能规范
+
+- 大列表必须分页（默认 `page_size=20`）
+- 常用查询字段加 `db_index=True`
+- 用 `select_related` 减少外键查询，`prefetch_related` 减少多对多查询
+- 耗时操作（导出、报表、批量同步）走 Celery 异步任务
+
+---
+
+## 测试规范
+
+- 每个新 API 写多租户隔离测试：在 `tenant_a` 创建数据，在 `tenant_b` 上下文应该完全看不见
+- 用 `django_tenants.utils.schema_context` + `APIClient` + `SERVER_NAME` 头切换租户
+- 验证未登录请求返回 401/403
+- 框架：`pytest` + `pytest-django` + `django-tenants` test utilities
+
+---
+
+## 项目工具函数速查
+
+```python
+# === 租户上下文（推荐）===
+from django_tenants.utils import schema_context, get_public_schema_name
+with schema_context(tenant.schema_name):
+    ...  # 在该租户 schema 中执行 ORM 操作
+
+# === 当前请求的租户 ===
+tenant = request.tenant  # django-tenants 中间件注入
+domain = request.get_host()
+
+# === RBAC（仍在用，与租户隔离正交）===
+from users.models import (
+    resolve_membership_for_rbac,   # 当前 user 在当前租户下的成员关系
+    user_has_rbac_permission,      # 权限码校验
+    UserKind,                      # 平台 / 租户管理员 / 普通成员
+)
+
+# === 已废弃，禁止用于租户隔离 ===
+# filter_queryset_by_data_scope —— 仅在按「用户数据范围」(部门、上下级) 过滤时才用 owner_field 参数
+```
+
+---
+
+## 开发检查清单（新业务模块）
+
+- [ ] App 已加入 `TENANT_APPS`（不是 `SHARED_APPS`）
+- [ ] 模型继承 `BaseModel`，**没有** `tenant` FK
+- [ ] 所有字段有 `verbose_name`，重要字段有 `help_text`
+- [ ] 模型定义了 `__str__`
+- [ ] Meta 类有 `db_table`、`verbose_name`、`indexes`、软删感知的 `UniqueConstraint`
+- [ ] Serializer 显式声明 `fields`，**没有** `tenant` 注入
+- [ ] ViewSet 直接 `Model.objects.all()`，**没有** 调 `filter_queryset_by_data_scope`
+- [ ] 所有 API 有 `permission_classes`（至少 `IsAuthenticated`）
+- [ ] 多租户隔离测试已写（schema_a 创建 / schema_b 不可见）
+- [ ] URL 用 `DefaultRouter` 注册
